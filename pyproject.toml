@@ -16,6 +16,7 @@ dependencies = [
   "huggingface-hub>=2.4.0",
   "transformers>=5.20.2",
   "joblib>=1.6.0",
+  "opencv-python>=5.1.0.95",
 ]
 
 [tool.uv]

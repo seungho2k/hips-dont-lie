@@ -1,0 +1,313 @@
+"""Experiment 7: real dance video seen only through circular holes at the joints.
+
+    ./scripts/fetch_aist.sh                 # once: AIST++ cameras + 3D keypoints (Ballet Jazz)
+    uv run python exp7_aist.py              # then open http://localhost:8080
+
+AIST++ 3D keypoints (COCO-17, 60 fps) are projected into one AIST Dance DB camera. Around each
+joint a disc of the video is cut out; the disc is pasted at a position noised like a diffusion
+forward process, x_tau = sqrt(abar) x0 + sqrt(1 - abar) eps, in body-normalised coordinates, with
+tau(f) following the same pulse / ramp / dip schedules as the motion experiments. The view can
+track any joint (that joint stays at the canvas centre).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sys
+import threading
+import time
+
+import imageio.v2 as imageio
+import numpy as np
+import viser
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from aist import ANNO_FPS, COCO, FACE, Aist  # noqa: E402
+from patches import Look, alpha_bar, coherent_noise, render, FrameStore  # noqa: E402
+from schedule import DipSchedule, PulseSchedule, RampSchedule  # noqa: E402
+from viewer_common import CurvePlot, PersistentGui, add_space_toggle  # noqa: E402
+
+OUT_DIR = os.path.join(ROOT, "outputs")
+VIDEO_W, VIDEO_H, OUT_FPS = 1080, 1350, 30
+T = 15.0
+PLANE_H = 1.35                      # scene units for the image plane
+TRACK = ("hips mid", "fixed", *COCO)
+
+
+def main():
+    data = Aist(os.path.join(ROOT, ".cache/aist"))
+    seqs = data.sequences("gJB")
+    if not seqs:
+        sys.exit("no AIST++ keypoints found: run ./scripts/fetch_aist.sh")
+    default_seq = "gJB_sFM_cAll_d07_mJB2_ch03" if "gJB_sFM_cAll_d07_mJB2_ch03" in seqs else seqs[0]
+
+    server = viser.ViserServer(port=8080)
+    server.gui.configure_theme(dark_mode=True)
+    server.scene.set_up_direction("+y")
+
+    # ------------------------------------------------------------------ GUI
+    with server.gui.add_folder("Clip"):
+        g_seq = server.gui.add_dropdown("sequence", tuple(seqs), initial_value=default_seq,
+                                        hint="sBM = basic dance (short loops), sFM = advanced choreography.")
+        g_cam = server.gui.add_dropdown("camera", tuple(f"c{k:02d}" for k in range(1, 10)), initial_value="c01")
+        g_status = server.gui.add_markdown("")
+    with server.gui.add_folder("Playback"):
+        g_play = server.gui.add_checkbox("playing", True)
+        g_frame = server.gui.add_slider("frame", 0, 1, 1, 0)
+        g_speed = server.gui.add_dropdown("speed", ("real (60→30)", "slow ×0.5"), initial_value="real (60→30)",
+                                          hint="Source is 60 fps; real speed shows every 2nd frame at 30 fps.")
+        g_loop = server.gui.add_checkbox("loop", True)
+    with server.gui.add_folder("Schedule  τ(f)"):
+        g_stype = server.gui.add_dropdown("type", ("pulses", "ramp", "dip", "none"), initial_value="pulses")
+        g_pframes = server.gui.add_text("pulse frames", "", hint="Output frames (30 fps). Empty = evenly spaced.")
+        g_pcount = server.gui.add_slider("pulse count", 0, 20, 1, 3)
+        g_ppeak = server.gui.add_slider("pulse peak τ", 0.5, T, 0.5, 12.0)
+        g_pattack = server.gui.add_slider("pulse attack (fr)", 0, 30, 1, 4)
+        g_pdecay = server.gui.add_slider("pulse decay (fr)", 1, 120, 1, 20)
+        g_rfade = server.gui.add_slider("ramp in end", 0.0, 0.99, 0.01, 0.2)
+        g_rstart = server.gui.add_slider("ramp out start", 0.0, 0.99, 0.01, 0.7)
+        g_rpeak = server.gui.add_slider("ramp max τ", 0.5, T, 0.5, T)
+        g_rcurve = server.gui.add_dropdown("ramp curve", ("linear", "ease in", "ease out", "ease in-out", "exponential"),
+                                           initial_value="ease in")
+        g_rpower = server.gui.add_slider("ramp steepness", 0.2, 10.0, 0.1, 2.0)
+        g_dhigh = server.gui.add_slider("dip high τ", 0.0, T, 0.5, T)
+        g_dlow = server.gui.add_slider("dip low τ", 0.0, T, 0.5, 0.0)
+        g_dcenter = server.gui.add_slider("dip center", 0.0, 1.0, 0.01, 0.5)
+        g_dwidth = server.gui.add_slider("dip half width (fr)", 5, 1200, 5, 300)
+        g_dsharp = server.gui.add_slider("dip sharpness", 1.0, 12.0, 0.5, 4.0)
+        g_base = server.gui.add_slider("base τ", 0.0, T, 0.1, 0.0)
+        plot = CurvePlot(server)
+    with server.gui.add_folder("Noise"):
+        g_nscale = server.gui.add_slider("noise scale", 0.0, 4.0, 0.05, 1.0,
+                                         hint="ε in units of half the body height (at τ = 15 the discs are "
+                                              "scattered around the hips with this spread).")
+        g_ncoh = server.gui.add_slider("temporal coherence", 0.0, 0.999, 0.001, 0.9,
+                                       hint="AR(1) correlation of ε between output frames (0 = new noise every frame).")
+        g_nshrink = server.gui.add_checkbox("shrink √ᾱ", True,
+                                            hint="Diffusion forward process: the clean offset is scaled by √ᾱ. "
+                                                 "Off: only noise is added.")
+        g_seed = server.gui.add_number("seed", 0, step=1)
+    with server.gui.add_folder("Discs"):
+        g_joints = server.gui.add_dropdown("joints", ("body (13)", "all (17)"), initial_value="body (13)",
+                                           hint="body: nose without eyes / ears.")
+        g_radius = server.gui.add_slider("radius (src px)", 4.0, 150.0, 1.0, 30.0)
+        g_feather = server.gui.add_slider("soft edge (px)", 0.0, 40.0, 0.5, 2.0)
+        g_zoom = server.gui.add_slider("zoom", 0.5, 6.0, 0.05, 2.0, hint="Output px per source px.")
+        g_bg = server.gui.add_rgb("background", (0, 0, 0))
+        g_gray = server.gui.add_checkbox("grayscale", False)
+        g_depth = server.gui.add_checkbox("near on top", True, hint="Discs nearer to the camera are drawn last.")
+    with server.gui.add_folder("Tracking"):
+        g_track = server.gui.add_dropdown("track", TRACK, initial_value="hips mid",
+                                          hint="This point (unnoised) stays at the canvas centre. fixed: the clip's "
+                                               "mean hips position.")
+        g_tsmooth = server.gui.add_slider("smoothing (fr)", 0.0, 30.0, 0.5, 0.0, hint="Gaussian σ; 0 = exact.")
+    with server.gui.add_folder("Export"):
+        g_xstart = server.gui.add_slider("start (s)", 0.0, 60.0, 0.1, 0.0)
+        g_xlen = server.gui.add_slider("length (s, 0 = to end)", 0.0, 60.0, 0.5, 0.0)
+        g_export = server.gui.add_button("Export MP4 (1080x1350)", color="green")
+        g_resetgui = server.gui.add_button("reset panel to defaults")
+        g_fit = server.gui.add_button("fit view")
+    add_space_toggle(server)
+
+    persisted = {k: v for k, v in locals().items()
+                 if k.startswith("g_") and k not in ("g_play", "g_frame")
+                 and type(v).__name__ in ("GuiSliderHandle", "GuiCheckboxHandle", "GuiDropdownHandle",
+                                          "GuiNumberHandle", "GuiRgbHandle", "GuiTextHandle")}
+    pstate = PersistentGui(os.path.join(ROOT, ".cache/gui_state/exp7.json"), persisted)
+    pstate.restore()
+    pstate.start_saving()
+    g_resetgui.on_click(lambda _: (pstate.reset(), setattr(g_status, "content", "panel state cleared; restart to apply")))
+
+    groups = {"pulses": (g_pframes, g_pcount, g_ppeak, g_pattack, g_pdecay),
+              "ramp": (g_rfade, g_rstart, g_rpeak, g_rcurve, g_rpower),
+              "dip": (g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp)}
+
+    def sched_visibility(_=None):
+        for k, hs in groups.items():
+            for h in hs:
+                h.visible = g_stype.value == k
+        g_base.visible = g_stype.value in ("pulses", "ramp")
+    g_stype.on_update(sched_visibility)
+    sched_visibility()
+
+    # ------------------------------------------------------------------ clip state
+    st: dict = {"clip": None, "tau": None, "eps": None, "anchor": None}
+    lock = threading.RLock()
+
+    def set_status(msg: str):
+        g_status.content = msg
+
+    def load_clip(_=None):
+        seq, cam_name = g_seq.value, g_cam.value
+        set_status(f"loading {seq} / {cam_name} …")
+        X = data.keypoints3d(seq)
+        cam = data.camera(seq, cam_name)
+        uv, depth = data.project(X, cam)
+        try:
+            path = data.video_path(seq, cam_name, progress=lambda p: set_status(f"downloading video {p:.0%}"))
+        except Exception as e:                                           # noqa: BLE001
+            set_status(f"video download failed: {e}")
+            return
+        with lock:
+            if st["clip"] is not None:
+                st["clip"]["store"].stop()
+            hips = uv[:, [11, 12]].mean(1)
+            height = np.median(uv[..., 1].max(1) - uv[..., 1].min(1))
+            store = FrameStore(path, uv, on_progress=lambda p: set_status(
+                f"{seq} / {cam_name}: {len(uv)} frames ({len(uv) / ANNO_FPS:.1f} s), decoded {p:.0%}"))
+            st["clip"] = dict(seq=seq, cam=cam_name, uv=uv, depth=depth, hips=hips, scale=0.5 * height,
+                              store=store, n=len(uv))
+            g_frame.max = len(uv) - 1
+            g_frame.value = min(g_frame.value, len(uv) - 1)
+            g_xstart.max = round(len(uv) / ANNO_FPS, 1)
+            g_xlen.max = round(len(uv) / ANNO_FPS, 1)
+        rebuild()
+
+    def step() -> int:
+        return 2 if g_speed.value.startswith("real") else 1
+
+    def schedule():
+        if g_stype.value == "pulses":
+            return PulseSchedule(frames=g_pframes.value, count=int(g_pcount.value), peak=g_ppeak.value,
+                                 attack=int(g_pattack.value), decay=int(g_pdecay.value), base=g_base.value)
+        if g_stype.value == "ramp":
+            return RampSchedule(fade_in=g_rfade.value, start=g_rstart.value, peak=g_rpeak.value, base=g_base.value,
+                                curve=g_rcurve.value, power=g_rpower.value)
+        if g_stype.value == "dip":
+            return DipSchedule(high=g_dhigh.value, low=g_dlow.value, center=g_dcenter.value,
+                               half_width=g_dwidth.value, sharpness=g_dsharp.value)
+        return None
+
+    def rebuild(_=None):
+        """Recompute tau per source frame, noise and the tracking anchor."""
+        with lock:
+            c = st["clip"]
+            if c is None:
+                return
+            n_src, s = c["n"], step()
+            n_out = (n_src + s - 1) // s
+            sch = schedule()
+            lv = sch.levels(n_out) if sch is not None else np.zeros(n_out)
+            st["tau"] = np.repeat(lv, s)[:n_src]
+            eps = coherent_noise(n_out, (17, 2), float(g_ncoh.value), int(g_seed.value))
+            st["eps"] = np.repeat(eps, s, axis=0)[:n_src]
+            t = g_track.value
+            if t == "fixed":
+                anchor = np.repeat(c["hips"].mean(0, keepdims=True), n_src, 0)
+            elif t == "hips mid":
+                anchor = c["hips"].copy()
+            else:
+                anchor = c["uv"][:, COCO.index(t)].copy()
+            sig = g_tsmooth.value * s                           # output frames -> source frames
+            if sig > 0:
+                from scipy.ndimage import gaussian_filter1d
+                anchor = gaussian_filter1d(anchor, sig, axis=0, mode="nearest")
+            st["anchor"] = anchor
+            plot.set_values(lv, vmax=T)
+
+    for h in (g_stype, g_pframes, g_pcount, g_ppeak, g_pattack, g_pdecay, g_rfade, g_rstart, g_rpeak, g_rcurve,
+              g_rpower, g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp, g_base, g_ncoh, g_seed, g_track, g_tsmooth,
+              g_speed):
+        h.on_update(rebuild)
+    g_seq.on_update(lambda _: threading.Thread(target=load_clip, daemon=True).start())
+    g_cam.on_update(lambda _: threading.Thread(target=load_clip, daemon=True).start())
+
+    def look() -> Look:
+        return Look(VIDEO_W, VIDEO_H, radius=g_radius.value, feather=g_feather.value, zoom=g_zoom.value,
+                    background=tuple(int(v) for v in g_bg.value), grayscale=g_gray.value,
+                    depth_order=g_depth.value)
+
+    def frame_image(i: int) -> np.ndarray | None:
+        with lock:
+            c = st["clip"]
+            if c is None or st["tau"] is None:
+                return None
+            got = c["store"].get(i)
+            if got is None:
+                return None
+            crop, origin = got
+            keep = np.array([j for j in range(17) if g_joints.value.startswith("all") or j not in FACE])
+            src = c["uv"][i, keep]
+            center, scale = c["hips"][i], c["scale"]
+            ab = float(alpha_bar(st["tau"][i], T))
+            y0 = (src - center) / scale
+            k = np.sqrt(ab) if g_nshrink.value else 1.0
+            y = k * y0 + np.sqrt(1 - ab) * g_nscale.value * st["eps"][i, keep]
+            pos = center + scale * y                                  # noised source-px position
+            dst = np.array([VIDEO_W / 2, VIDEO_H / 2]) + g_zoom.value * (pos - st["anchor"][i])
+            return render(crop, origin, src, dst, c["depth"][i, keep], look())
+
+    # ------------------------------------------------------------------ view
+    blank = np.zeros((VIDEO_H // 4, VIDEO_W // 4, 3), np.uint8)
+    plane = server.scene.add_image("/frame", blank, PLANE_H * VIDEO_W / VIDEO_H, PLANE_H, format="jpeg",
+                                   jpeg_quality=90, cast_shadow=False, receive_shadow=False)
+
+    def fit(client: viser.ClientHandle):
+        fov = np.deg2rad(40.0)
+        client.camera.fov = fov
+        client.camera.up_direction = (0.0, 1.0, 0.0)
+        client.camera.look_at = (0.0, 0.0, 0.0)
+        client.camera.position = (0.0, 0.0, 1.08 * PLANE_H / 2 / np.tan(fov / 2))
+
+    fov0 = np.deg2rad(40.0)
+    server.initial_camera.fov = fov0
+    server.initial_camera.up = (0.0, 1.0, 0.0)
+    server.initial_camera.look_at = (0.0, 0.0, 0.0)
+    server.initial_camera.position = (0.0, 0.0, 1.08 * PLANE_H / 2 / np.tan(fov0 / 2))
+    g_fit.on_click(lambda e: [fit(c) for c in server.get_clients().values()])
+
+    def loop():
+        while True:
+            t0 = time.time()
+            c = st["clip"]
+            if c is not None:
+                i = int(g_frame.value)
+                if g_play.value:
+                    nxt = i + step()
+                    if nxt >= c["n"]:
+                        nxt = 0 if g_loop.value else c["n"] - 1
+                    if c["store"].crops[min(nxt, c["n"] - 1)] is not None:
+                        i = nxt
+                        g_frame.value = i
+                img = frame_image(i)
+                if img is not None:
+                    plane.image = img[::-1]     # viser image planes put row 0 at -y
+                    plot.set_cursor(i // step())
+            time.sleep(max(0.0, 1.0 / OUT_FPS - (time.time() - t0)))
+
+    # ------------------------------------------------------------------ export
+    @g_export.on_click
+    def _(_):
+        c = st["clip"]
+        if c is None or c["store"].loaded < c["n"]:
+            set_status("wait until the video is fully decoded")
+            return
+        s = step()
+        a = int(g_xstart.value * ANNO_FPS)
+        b = c["n"] if g_xlen.value <= 0 else min(c["n"], a + int(g_xlen.value * ANNO_FPS))
+        os.makedirs(OUT_DIR, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(OUT_DIR, f"exp7_{stamp}.mp4")
+        g_export.disabled = True
+        writer = imageio.get_writer(path, fps=OUT_FPS, codec="libx264", quality=8, macro_block_size=1)
+        frames = range(a - a % s, b, s)
+        for k, i in enumerate(frames):
+            writer.append_data(frame_image(i))
+            if k % 30 == 0:
+                set_status(f"exporting {k}/{len(frames)}")
+        writer.close()
+        meta = {k: (list(v.value) if isinstance(v.value, tuple) else v.value) for k, v in persisted.items()}
+        meta.update(source_frames=[a, b], file=os.path.basename(path))
+        json.dump(meta, open(path[:-4] + ".json", "w"), indent=1)
+        g_export.disabled = False
+        set_status(f"saved outputs/{os.path.basename(path)}")
+
+    threading.Thread(target=load_clip, daemon=True).start()
+    print("open http://localhost:8080")
+    loop()
+
+
+if __name__ == "__main__":
+    main()

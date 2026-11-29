@@ -22,6 +22,32 @@ mkdir -p data/lafan1 && curl -L -o /tmp/lafan1.zip \
   && unzip -o /tmp/lafan1.zip -d data/lafan1
 ```
 
+## Experiment 7 — real dance video through holes at the joints (AIST++)
+
+```bash
+./scripts/fetch_aist.sh          # once: AIST++ cameras + 3D keypoints (Ballet Jazz, gJB)
+uv run python exp7_aist.py       # open http://localhost:8080
+```
+
+[AIST++](https://google.github.io/aistplusplus_dataset/) 3D keypoints (COCO-17, 60 fps, temporally optimised) are
+projected into one camera of the [AIST Dance Video DB](https://aistdancedb.ongaaccel.jp/) (c01–c09; the video is
+downloaded on first use into `.cache/aist/videos/`, ~50 MB). Around every joint a disc of the video is cut out
+and pasted on a plain background, so the dancer is seen only through those holes. The genre is Ballet Jazz, the
+closest AIST genre to classical dance (sFM = advanced choreography, sBM = basic). Videos are for research use
+only under the AIST Dance DB terms.
+
+- **Noise** — the disc is cut at the true joint and pasted at a noised position, like a diffusion forward
+  process in body-normalised coordinates (origin at the hips midpoint, unit = half the body height):
+  `y_τ = √ᾱ(τ) y + √(1−ᾱ(τ)) σ ε` with a cosine ᾱ over τ ∈ [0, 15]. `shrink √ᾱ` off adds noise only;
+  `noise scale` σ; ε is AR(1)-coherent over output frames (`temporal coherence`), fixed by `seed`
+- **Schedule τ(f)** — pulses / ramp / dip (as in experiment 2) or none, over the clip at 30 fps output frames
+- **Discs** — `body (13)` (nose without eyes / ears) or all 17 joints, radius in source pixels, soft edge,
+  zoom (output px per source px), background colour, grayscale, nearer discs drawn on top
+- **Tracking** — hips midpoint (default), any joint, or fixed; the tracked point (unnoised) stays at the canvas
+  centre, optional Gaussian smoothing
+- **Playback** — real speed (every 2nd source frame at 30 fps) or slow ×0.5, loop, space toggles play
+- **Export MP4** — 1080×1350 @ 30 fps of a start / length range into `outputs/` with a JSON of the panel
+
 ## Experiment 6 — endless real-time A-MDM with a repeating τ cycle
 
 ```bash
