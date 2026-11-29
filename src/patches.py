@@ -36,6 +36,7 @@ class FrameStore:
         self.crops: list[bytes | None] = [None] * self.n
         self.origin = np.zeros((self.n, 2), np.int32)
         self.loaded = 0
+        self.done = False
         self._stop = False
         self._uv = uv
         self._path = path
@@ -50,6 +51,9 @@ class FrameStore:
 
     def _run(self):
         cap = cv2.VideoCapture(self._path)
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if count > 0:
+            self.n = min(self.n, count)       # annotations can run a frame or two past the video
         i = 0
         while not self._stop and i < self.n:
             ok, img = cap.read()
@@ -70,6 +74,9 @@ class FrameStore:
             if self._cb and i % 60 == 0:
                 self._cb(i / self.n)
         cap.release()
+        if not self._stop:
+            self.n = i                         # exact usable length
+            self.done = True
         if self._cb:
             self._cb(1.0)
 

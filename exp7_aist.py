@@ -155,12 +155,19 @@ def main():
                 st["clip"]["store"].stop()
             hips = uv[:, [11, 12]].mean(1)
             height = np.median(uv[..., 1].max(1) - uv[..., 1].min(1))
-            store = FrameStore(path, uv, on_progress=lambda p: set_status(
-                f"{seq} / {cam_name}: {len(uv)} frames ({len(uv) / ANNO_FPS:.1f} s), decoded {p:.0%}"))
+            box: list[FrameStore] = []
+
+            def progress(p):
+                n = box[0].n if box else len(uv)
+                set_status(f"{seq} / {cam_name}: {n} frames ({n / ANNO_FPS:.1f} s), decoded {p:.0%}")
+                if box and box[0].done:
+                    g_frame.max = n - 1
+            store = FrameStore(path, uv, on_progress=progress)
+            box.append(store)
             st["clip"] = dict(seq=seq, cam=cam_name, uv=uv, depth=depth, hips=hips, scale=0.5 * height,
-                              store=store, n=len(uv))
-            g_frame.max = len(uv) - 1
-            g_frame.value = min(g_frame.value, len(uv) - 1)
+                              store=store)
+            g_frame.max = store.n - 1
+            g_frame.value = min(g_frame.value, store.n - 1)
             g_xstart.max = round(len(uv) / ANNO_FPS, 1)
             g_xlen.max = round(len(uv) / ANNO_FPS, 1)
         rebuild()
@@ -186,7 +193,7 @@ def main():
             c = st["clip"]
             if c is None:
                 return
-            n_src, s = c["n"], step()
+            n_src, s = len(c["uv"]), step()
             n_out = (n_src + s - 1) // s
             sch = schedule()
             lv = sch.levels(n_out) if sch is not None else np.zeros(n_out)
@@ -266,9 +273,10 @@ def main():
                 i = int(g_frame.value)
                 if g_play.value:
                     nxt = i + step()
-                    if nxt >= c["n"]:
-                        nxt = 0 if g_loop.value else c["n"] - 1
-                    if c["store"].crops[min(nxt, c["n"] - 1)] is not None:
+                    end = c["store"].n
+                    if nxt >= end:
+                        nxt = 0 if g_loop.value else i
+                    if c["store"].crops[nxt] is not None:
                         i = nxt
                         g_frame.value = i
                 img = frame_image(i)
@@ -281,12 +289,13 @@ def main():
     @g_export.on_click
     def _(_):
         c = st["clip"]
-        if c is None or c["store"].loaded < c["n"]:
+        if c is None or not c["store"].done:
             set_status("wait until the video is fully decoded")
             return
         s = step()
         a = int(g_xstart.value * ANNO_FPS)
-        b = c["n"] if g_xlen.value <= 0 else min(c["n"], a + int(g_xlen.value * ANNO_FPS))
+        n = c["store"].n
+        b = n if g_xlen.value <= 0 else min(n, a + int(g_xlen.value * ANNO_FPS))
         os.makedirs(OUT_DIR, exist_ok=True)
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(OUT_DIR, f"exp7_{stamp}.mp4")
