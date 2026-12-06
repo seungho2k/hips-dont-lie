@@ -25,7 +25,7 @@ import viser
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from aist import ANNO_FPS, COCO, FACE, Aist  # noqa: E402
-from patches import Look, alpha_bar, coherent_noise, render, FrameStore  # noqa: E402
+from patches import Look, alpha_bar, blank_canvas, coherent_noise, draw_bones, draw_discs, finish, FrameStore  # noqa: E402
 from schedule import DipSchedule, PulseSchedule, RampSchedule  # noqa: E402
 from viewer_common import CurvePlot, PersistentGui, add_space_toggle  # noqa: E402
 
@@ -34,6 +34,10 @@ VIDEO_W, VIDEO_H, OUT_FPS = 1080, 1350, 30
 T = 15.0
 PLANE_H = 1.35                      # scene units for the image plane
 TRACK = ("hips mid", "fixed", *COCO)
+NECK = 17                           # virtual point: midpoint of the (noised) shoulders
+BODY_BONES = [(0, NECK), (5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
+              (11, 13), (13, 15), (12, 14), (14, 16)]
+FACE_BONES = [(0, 1), (0, 2), (1, 3), (2, 4)]
 
 
 def main():
@@ -90,9 +94,14 @@ def main():
                                                  "Off: only noise is added.")
         g_seed = server.gui.add_number("seed", 0, step=1)
     with server.gui.add_folder("Discs"):
+        g_shape = server.gui.add_dropdown("cut shape", ("discs", "bones", "bones + discs"), initial_value="discs",
+                                          hint="discs: a circle at each joint. bones: a capsule along each bone "
+                                               "(nose to shoulder midpoint for the head), stretched between its "
+                                               "noised end joints.")
         g_joints = server.gui.add_dropdown("joints", ("body (13)", "all (17)"), initial_value="body (13)",
                                            hint="body: nose without eyes / ears.")
-        g_radius = server.gui.add_slider("radius (src px)", 4.0, 150.0, 1.0, 30.0)
+        g_radius = server.gui.add_slider("radius (src px)", 4.0, 150.0, 1.0, 30.0,
+                                         hint="Disc radius, or half the bone width.")
         g_feather = server.gui.add_slider("soft edge (px)", 0.0, 40.0, 0.5, 2.0)
         g_zoom = server.gui.add_slider("zoom", 0.5, 6.0, 0.05, 2.0, hint="Output px per source px.")
         g_bg = server.gui.add_rgb("background", (0, 0, 0))
@@ -235,16 +244,26 @@ def main():
             if got is None:
                 return None
             crop, origin = got
-            keep = np.array([j for j in range(17) if g_joints.value.startswith("all") or j not in FACE])
-            src = c["uv"][i, keep]
+            full = g_joints.value.startswith("all")
+            keep = np.array([j for j in range(17) if full or j not in FACE])
+            src = c["uv"][i]
             center, scale = c["hips"][i], c["scale"]
             ab = float(alpha_bar(st["tau"][i], T))
             y0 = (src - center) / scale
             k = np.sqrt(ab) if g_nshrink.value else 1.0
-            y = k * y0 + np.sqrt(1 - ab) * g_nscale.value * st["eps"][i, keep]
+            y = k * y0 + np.sqrt(1 - ab) * g_nscale.value * st["eps"][i]
             pos = center + scale * y                                  # noised source-px position
             dst = np.array([VIDEO_W / 2, VIDEO_H / 2]) + g_zoom.value * (pos - st["anchor"][i])
-            return render(crop, origin, src, dst, c["depth"][i, keep], look())
+            depth = c["depth"][i]
+            lk = look()
+            canvas = blank_canvas(lk)
+            if g_shape.value.startswith("bones"):
+                ext = lambda a: np.concatenate([a, a[[5, 6]].mean(0, keepdims=True)])
+                bones = BODY_BONES + (FACE_BONES if full else [])
+                draw_bones(canvas, crop, origin, ext(src), ext(dst), bones, ext(depth), lk)
+            if g_shape.value.endswith("discs"):
+                draw_discs(canvas, crop, origin, src[keep], dst[keep], depth[keep], lk)
+            return finish(canvas, lk)
 
     # ------------------------------------------------------------------ view
     blank = np.zeros((VIDEO_H // 4, VIDEO_W // 4, 3), np.uint8)

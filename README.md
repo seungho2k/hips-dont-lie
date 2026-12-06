@@ -41,6 +41,9 @@ only under the AIST Dance DB terms.
   `y_τ = √ᾱ(τ) y + √(1−ᾱ(τ)) σ ε` with a cosine ᾱ over τ ∈ [0, 15]. `shrink √ᾱ` off adds noise only;
   `noise scale` σ; ε is AR(1)-coherent over output frames (`temporal coherence`), fixed by `seed`
 - **Schedule τ(f)** — pulses / ramp / dip (as in experiment 2) or none, over the clip at 30 fps output frames
+- **Cut shape** — `discs` (a circle at each joint), `bones` (a capsule along each COCO bone, the head from the
+  nose to the shoulder midpoint; cut along the true bone and pasted between its noised end joints, so the
+  content stretches along the bone while its width stays `radius`), or `bones + discs`
 - **Discs** — `body (13)` (nose without eyes / ears) or all 17 joints, radius in source pixels, soft edge,
   zoom (output px per source px), background colour, grayscale, nearer discs drawn on top
 - **Tracking** — hips midpoint (default), any joint, or fixed; the tracked point (unnoised) stays at the canvas

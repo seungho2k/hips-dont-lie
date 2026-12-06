@@ -1,4 +1,5 @@
-"""Experiment 7 renderer: circular video patches cut at the joints and pasted at noised positions."""
+"""Experiment 7 renderer: video patches cut at the joints (discs) or along the bones (capsules) and pasted
+at noised positions."""
 from __future__ import annotations
 
 import threading
@@ -107,12 +108,33 @@ class Look:
     depth_order: bool = True
 
 
-def render(crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray, depth: np.ndarray,
-           look: Look) -> np.ndarray:
-    """RGB canvas with one disc per joint: content around `src` (source px) drawn at `dst` (output px)."""
-    W, H, z = look.width, look.height, look.zoom
-    canvas = np.empty((H, W, 3), np.float32)
+def blank_canvas(look: Look) -> np.ndarray:
+    canvas = np.empty((look.height, look.width, 3), np.float32)
     canvas[:] = np.asarray(look.background, np.float32)[::-1]          # BGR
+    return canvas
+
+
+def finish(canvas: np.ndarray, look: Look) -> np.ndarray:
+    """Float BGR canvas -> uint8 RGB (optionally grayscale)."""
+    out = canvas.clip(0, 255).astype(np.uint8)
+    if look.grayscale:
+        g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+        return np.repeat(g[..., None], 3, axis=2)
+    return out[..., ::-1].copy()
+
+
+def render(crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray, depth: np.ndarray,
+           look: Look, canvas: np.ndarray | None = None) -> np.ndarray:
+    """RGB canvas with one disc per joint: content around `src` (source px) drawn at `dst` (output px)."""
+    if canvas is None:
+        canvas = blank_canvas(look)
+    draw_discs(canvas, crop, origin, src, dst, depth, look)
+    return finish(canvas, look)
+
+
+def draw_discs(canvas: np.ndarray, crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray,
+               depth: np.ndarray, look: Look) -> None:
+    W, H, z = look.width, look.height, look.zoom
     r_out = max(look.radius * z, 0.5)
     half = int(np.ceil(r_out + look.feather)) + 1
     order = np.argsort(-depth) if look.depth_order else np.arange(len(src))
@@ -137,8 +159,49 @@ def render(crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarra
         sl = (slice(y0 - wy0, y1 - wy0), slice(x0 - wx0, x1 - wx0))
         c = canvas[y0:y1, x0:x1]
         c += a[sl] * (patch[sl] - c)
-    out = canvas.clip(0, 255).astype(np.uint8)
-    if look.grayscale:
-        g = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
-        return np.repeat(g[..., None], 3, axis=2)
-    return out[..., ::-1].copy()
+
+
+def draw_bones(canvas: np.ndarray, crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray,
+               bones: list[tuple[int, int]], depth: np.ndarray, look: Look) -> None:
+    """One capsule per bone (half-width look.radius source px), cut along the source segment src[a]-src[b]
+    and pasted along the noised segment dst[a]-dst[b]. Along the bone the content stretches with the
+    segment; across it (and in the round end caps) the scale is the zoom, so the width stays constant."""
+    W, H, z = look.width, look.height, look.zoom
+    r_out = max(look.radius * z, 0.5)
+    pad = r_out + look.feather + 1
+    fe = max(look.feather, 1e-3)
+    bd = np.array([0.5 * (depth[a] + depth[b]) for a, b in bones])
+    order = np.argsort(-bd) if look.depth_order else np.arange(len(bones))
+    for k in order:
+        a, b = bones[k]
+        da, db, sa, sb = dst[a], dst[b], src[a], src[b]
+        lo = np.floor(np.minimum(da, db) - pad).astype(int)
+        hi = np.ceil(np.maximum(da, db) + pad).astype(int)
+        x0, y0 = max(lo[0], 0), max(lo[1], 0)
+        x1, y1 = min(hi[0], W), min(hi[1], H)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        dv, sv = db - da, sb - sa
+        Ld, Ls = float(np.hypot(*dv)), float(np.hypot(*sv))
+        if Ld > 1e-6:
+            u = dv / Ld
+        else:
+            u, Ld = (sv / Ls if Ls > 1e-6 else np.array([1.0, 0.0])), 0.0
+        us = sv / Ls if Ls > 1e-6 else u
+        n, ns = np.array([-u[1], u[0]]), np.array([-us[1], us[0]])
+        X, Y = np.meshgrid(np.arange(x0, x1, dtype=np.float64), np.arange(y0, y1, dtype=np.float64))
+        rx, ry = X - da[0], Y - da[1]
+        along = rx * u[0] + ry * u[1]
+        across = rx * n[0] + ry * n[1]
+        ac = np.clip(along, 0.0, Ld)
+        alpha = np.clip((r_out - np.hypot(along - ac, across)) / fe + 0.5, 0.0, 1.0)
+        if not alpha.any():
+            continue
+        # source coordinate along the bone: stretched inside the segment, zoom scale in the caps
+        s_al = ac * (Ls / Ld if Ld > 1e-6 else 0.0) + (along - ac) / z
+        s_ac = across / z
+        mx = (sa[0] - origin[0] + s_al * us[0] + s_ac * ns[0]).astype(np.float32)
+        my = (sa[1] - origin[1] + s_al * us[1] + s_ac * ns[1]).astype(np.float32)
+        patch = cv2.remap(crop, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        c = canvas[y0:y1, x0:x1]
+        c += alpha[..., None] * (patch - c)
