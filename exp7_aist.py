@@ -297,6 +297,25 @@ def main():
     server.initial_camera.position = (0.0, 0.0, 1.08 * PLANE_H / 2 / np.tan(fov0 / 2))
     g_fit.on_click(lambda e: [fit(c) for c in server.get_clients().values()])
 
+    # 2D only: zoom and pan stay; an orbit snaps the camera back to the last straight-on view
+    @server.on_client_connect
+    def _(client: viser.ClientHandle):
+        good = {"look_at": np.zeros(3), "dist": 1.08 * PLANE_H / 2 / np.tan(fov0 / 2)}
+
+        @client.camera.on_update
+        def _(cam):
+            look_at, pos = np.asarray(cam.look_at, float), np.asarray(cam.position, float)
+            off = pos - look_at
+            dist = float(np.linalg.norm(off))
+            if dist > 1e-9 and off[2] / dist > 1 - 1e-4 and abs(look_at[2]) < 1e-3:
+                good["look_at"], good["dist"] = look_at, dist       # straight on: pan / zoom are fine
+                return
+            la, d = good["look_at"], good["dist"]
+            with client.atomic():
+                cam.up_direction = (0.0, 1.0, 0.0)
+                cam.look_at = (la[0], la[1], 0.0)
+                cam.position = (la[0], la[1], d)
+
     def end_pick():
         st["picking"] = False
         server.scene.remove_click_callback()
