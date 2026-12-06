@@ -48,7 +48,7 @@ only under the AIST Dance DB terms.
 - **Schedule τ(f)** — pulses / ramp / dip (as in experiment 2) or none, over the clip at 30 fps output frames
 - **Cut shape** — `discs` (a circle at each joint), `bones` (a capsule along each COCO bone, the head from the
   nose to the shoulder midpoint; cut along the true bone and pasted between its noised end joints, so the
-  content stretches along the bone while its width stays `radius`), or `bones + discs`
+  content stretches along the bone while its width stays `radius`), , `bones + discs`, or `bones + head disc` (the head is a circle with no bone to the neck)
 - **Discs** — `body (13)` (nose without eyes / ears) or all 17 joints, radius in source pixels, soft edge,
   zoom (output px per source px), background colour (`eyedropper` shows the whole frame and picks the clicked
   colour, e.g. to hide the discs in the studio backdrop), grayscale, nearer discs drawn on top

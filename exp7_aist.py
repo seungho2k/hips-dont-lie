@@ -111,10 +111,12 @@ def main():
                                                  "Off: only noise is added.")
         g_seed = server.gui.add_number("seed", 0, step=1)
     with server.gui.add_folder("Discs"):
-        g_shape = server.gui.add_dropdown("cut shape", ("discs", "bones", "bones + discs"), initial_value="discs",
+        g_shape = server.gui.add_dropdown("cut shape", ("discs", "bones", "bones + discs", "bones + head disc"),
+                                          initial_value="discs",
                                           hint="discs: a circle at each joint. bones: a capsule along each bone "
                                                "(nose to shoulder midpoint for the head), stretched between its "
-                                               "noised end joints.")
+                                               "noised end joints. bones + head disc: the head is a circle and "
+                                               "has no bone to the neck.")
         g_joints = server.gui.add_dropdown("joints", ("body", "all"), initial_value="body",
                                            hint="body: COCO without eyes / ears, SMPL without the hand and foot "
                                                 "end joints (and their bones).")
@@ -346,13 +348,17 @@ def main():
             src_e, dst_e, depth_e = ext(src), ext(dst), ext(depth)
             spine = g_torso.value == "spine"
             head, hs = set(sk["head"]), float(g_head.value)
+            head_disc = g_shape.value == "bones + head disc"
             if g_shape.value.startswith("bones"):
                 bones = [(a, b) for a, b in sk["bones"] + sk["torso_spine" if spine else "torso_box"]
-                         if full or (a not in sk["hidden"] and b not in sk["hidden"])]
+                         if (full or (a not in sk["hidden"] and b not in sk["hidden"]))
+                         and not (head_disc and (a in head or b in head))]
                 bscale = np.array([hs if (a in head or b in head) else 1.0 for a, b in bones])
                 draw_bones(canvas, crop, origin, src_e, dst_e, bones, depth_e, lk, bscale)
-            if g_shape.value.endswith("discs"):
+            if g_shape.value.endswith("discs") or head_disc:
                 idx = list(keep) + (sk["spine_points"] if spine else [])
+                if head_disc:
+                    idx = [j for j in idx if j in head]
                 dscale = np.array([hs if j in head else 1.0 for j in idx])
                 draw_discs(canvas, crop, origin, src_e[idx], dst_e[idx], depth_e[idx], lk, dscale)
             return finish(canvas, lk)
