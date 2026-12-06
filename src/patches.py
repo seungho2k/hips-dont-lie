@@ -133,13 +133,14 @@ def render(crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarra
 
 
 def draw_discs(canvas: np.ndarray, crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray,
-               depth: np.ndarray, look: Look) -> None:
+               depth: np.ndarray, look: Look, scales: np.ndarray | None = None) -> None:
+    """scales: optional per-disc radius multiplier."""
     W, H, z = look.width, look.height, look.zoom
-    r_out = max(look.radius * z, 0.5)
-    half = int(np.ceil(r_out + look.feather)) + 1
     order = np.argsort(-depth) if look.depth_order else np.arange(len(src))
-    yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
     for j in order:
+        r_out = max(look.radius * z * (1.0 if scales is None else float(scales[j])), 0.5)
+        half = int(np.ceil(r_out + look.feather)) + 1
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
         q = dst[j]
         cx, cy = int(np.floor(q[0])), int(np.floor(q[1]))
         wx0, wy0 = cx - half, cy - half
@@ -162,18 +163,20 @@ def draw_discs(canvas: np.ndarray, crop: np.ndarray, origin: np.ndarray, src: np
 
 
 def draw_bones(canvas: np.ndarray, crop: np.ndarray, origin: np.ndarray, src: np.ndarray, dst: np.ndarray,
-               bones: list[tuple[int, int]], depth: np.ndarray, look: Look) -> None:
+               bones: list[tuple[int, int]], depth: np.ndarray, look: Look,
+               scales: np.ndarray | None = None) -> None:
     """One capsule per bone (half-width look.radius source px), cut along the source segment src[a]-src[b]
     and pasted along the noised segment dst[a]-dst[b]. Along the bone the content stretches with the
-    segment; across it (and in the round end caps) the scale is the zoom, so the width stays constant."""
+    segment; across it (and in the round end caps) the scale is the zoom, so the width stays constant.
+    scales: optional per-bone width multiplier."""
     W, H, z = look.width, look.height, look.zoom
-    r_out = max(look.radius * z, 0.5)
-    pad = r_out + look.feather + 1
     fe = max(look.feather, 1e-3)
     bd = np.array([0.5 * (depth[a] + depth[b]) for a, b in bones])
     order = np.argsort(-bd) if look.depth_order else np.arange(len(bones))
     for k in order:
         a, b = bones[k]
+        r_out = max(look.radius * z * (1.0 if scales is None else float(scales[k])), 0.5)
+        pad = r_out + look.feather + 1
         da, db, sa, sb = dst[a], dst[b], src[a], src[b]
         lo = np.floor(np.minimum(da, db) - pad).astype(int)
         hi = np.ceil(np.maximum(da, db) + pad).astype(int)

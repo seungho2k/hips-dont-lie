@@ -37,11 +37,15 @@ T = 15.0
 PLANE_H = 1.35                      # scene units for the image plane
 TRACK = ("hips mid", "fixed", *COCO, *(j for j in smpl_mod.JOINTS if j not in COCO))
 SKELETONS = ("COCO-17", "SMPL-24")
-# COCO: point 17 is virtual, the midpoint of the (noised) shoulders, so the head bone runs nose -> neck
-COCO_SKEL = dict(names=COCO, hips=(11, 12), hidden=FACE, virtual=[(5, 6)],
-                 bones=[(0, 17), (5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
-                        (11, 13), (13, 15), (12, 14), (14, 16), (0, 1), (0, 2), (1, 3), (2, 4)])
-SMPL_SKEL = dict(names=smpl_mod.JOINTS, hips=(1, 2), hidden=smpl_mod.ENDS, virtual=[], bones=smpl_mod.BONES)
+# COCO: points 17 (neck) and 18 (pelvis) are virtual, the midpoints of the (noised) shoulders and hips.
+# The torso is either the box of shoulders and hips or a spine (pelvis -> neck) with collar / hip lines.
+COCO_SKEL = dict(names=COCO, hips=(11, 12), hidden=FACE, virtual=[(5, 6), (11, 12)], head=(0, 1, 2, 3, 4),
+                 bones=[(0, 17), (5, 7), (7, 9), (6, 8), (8, 10), (11, 13), (13, 15), (12, 14), (14, 16),
+                        (0, 1), (0, 2), (1, 3), (2, 4)],
+                 torso_box=[(5, 6), (5, 11), (6, 12), (11, 12)],
+                 torso_spine=[(17, 18), (17, 5), (17, 6), (18, 11), (18, 12)], spine_points=[17, 18])
+SMPL_SKEL = dict(names=smpl_mod.JOINTS, hips=(1, 2), hidden=smpl_mod.ENDS, virtual=[], head=(15,),
+                 bones=smpl_mod.BONES, torso_box=[], torso_spine=[], spine_points=[])
 SMPL_DIR = os.path.join(ROOT, "data/smpl")
 
 
@@ -114,8 +118,17 @@ def main():
         g_joints = server.gui.add_dropdown("joints", ("body", "all"), initial_value="body",
                                            hint="body: COCO without eyes / ears, SMPL without the hand and foot "
                                                 "end joints (and their bones).")
+        g_torso = server.gui.add_dropdown("torso", ("box", "spine"), initial_value="box",
+                                          hint="COCO only (SMPL already has a spine). box: shoulders and hips "
+                                               "joined in a rectangle. spine: a centre line from the pelvis "
+                                               "(hips midpoint) to the neck (shoulders midpoint), with short "
+                                               "lines out to the shoulders and hips; discs also at the pelvis "
+                                               "and neck.")
         g_radius = server.gui.add_slider("radius (src px)", 4.0, 150.0, 1.0, 30.0,
                                          hint="Disc radius, or half the bone width.")
+        g_head = server.gui.add_slider("face size ×", 0.5, 5.0, 0.05, 1.0,
+                                       hint="Radius / width multiplier for the head: COCO nose, eyes, ears and "
+                                            "their bones; SMPL head joint and the neck-head bone.")
         g_feather = server.gui.add_slider("soft edge (px)", 0.0, 40.0, 0.5, 2.0)
         g_zoom = server.gui.add_slider("zoom", 0.5, 6.0, 0.05, 2.0, hint="Output px per source px.")
         g_bg = server.gui.add_rgb("background", (0, 0, 0))
@@ -129,6 +142,9 @@ def main():
                                           hint="This point (unnoised) stays at the canvas centre. fixed: the clip's "
                                                "mean hips position.")
         g_tsmooth = server.gui.add_slider("smoothing (fr)", 0.0, 30.0, 0.5, 0.0, hint="Gaussian σ; 0 = exact.")
+        g_tflat = server.gui.add_checkbox("ignore height", False,
+                                          hint="Follow the tracked point horizontally only; its height on screen "
+                                               "is held at the clip average, so jumps and drops show.")
     with server.gui.add_folder("Export"):
         g_xstart = server.gui.add_slider("start (s)", 0.0, 60.0, 0.1, 0.0)
         g_xlen = server.gui.add_slider("length (s, 0 = to end)", 0.0, 60.0, 0.5, 0.0)
@@ -260,11 +276,13 @@ def main():
             if sig > 0:
                 from scipy.ndimage import gaussian_filter1d
                 anchor = gaussian_filter1d(anchor, sig, axis=0, mode="nearest")
+            if g_tflat.value:
+                anchor[:, 1] = anchor[:, 1].mean()
             st["anchor"] = anchor
             plot.set_values(lv, vmax=T)
 
     for h in (g_stype, g_pframes, g_pcount, g_ppeak, g_pattack, g_pdecay, g_rfade, g_rstart, g_rpeak, g_rcurve,
-              g_rpower, g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp, g_base, g_ncoh, g_seed, g_track, g_tsmooth,
+              g_rpower, g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp, g_base, g_ncoh, g_seed, g_track, g_tsmooth, g_tflat,
               g_speed):
         h.on_update(rebuild)
     def seq_options():
@@ -324,13 +342,19 @@ def main():
             depth = c["depth"][i]
             lk = look()
             canvas = blank_canvas(lk)
+            ext = lambda a: np.concatenate([a] + [a[list(v)].mean(0, keepdims=True) for v in sk["virtual"]])
+            src_e, dst_e, depth_e = ext(src), ext(dst), ext(depth)
+            spine = g_torso.value == "spine"
+            head, hs = set(sk["head"]), float(g_head.value)
             if g_shape.value.startswith("bones"):
-                ext = lambda a: np.concatenate([a] + [a[list(v)].mean(0, keepdims=True) for v in sk["virtual"]])
-                bones = [(a, b) for a, b in sk["bones"]
+                bones = [(a, b) for a, b in sk["bones"] + sk["torso_spine" if spine else "torso_box"]
                          if full or (a not in sk["hidden"] and b not in sk["hidden"])]
-                draw_bones(canvas, crop, origin, ext(src), ext(dst), bones, ext(depth), lk)
+                bscale = np.array([hs if (a in head or b in head) else 1.0 for a, b in bones])
+                draw_bones(canvas, crop, origin, src_e, dst_e, bones, depth_e, lk, bscale)
             if g_shape.value.endswith("discs"):
-                draw_discs(canvas, crop, origin, src[keep], dst[keep], depth[keep], lk)
+                idx = list(keep) + (sk["spine_points"] if spine else [])
+                dscale = np.array([hs if j in head else 1.0 for j in idx])
+                draw_discs(canvas, crop, origin, src_e[idx], dst_e[idx], depth_e[idx], lk, dscale)
             return finish(canvas, lk)
 
     # ------------------------------------------------------------------ view

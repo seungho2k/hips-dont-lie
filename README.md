@@ -52,8 +52,12 @@ only under the AIST Dance DB terms.
 - **Discs** — `body (13)` (nose without eyes / ears) or all 17 joints, radius in source pixels, soft edge,
   zoom (output px per source px), background colour (`eyedropper` shows the whole frame and picks the clicked
   colour, e.g. to hide the discs in the studio backdrop), grayscale, nearer discs drawn on top
+- **Torso / face** — `torso: box` (shoulders and hips in a rectangle) or `spine` (COCO: a centre line from the hips
+  midpoint to the shoulders midpoint, short lines out to the shoulders and hips, discs at both midpoints; SMPL
+  already has a spine); `face size ×` enlarges the head discs / bones
 - **Tracking** — hips midpoint (default), any joint, or fixed; the tracked point (unnoised) stays at the canvas
-  centre, optional Gaussian smoothing
+  centre, optional Gaussian smoothing; `ignore height` follows horizontally only (height held at the clip
+  average)
 - **Playback** — real speed (every 2nd source frame at 30 fps) or slow ×0.5, loop, space toggles play
 - **Export MP4** — 1080×1350 @ 30 fps of a start / length range into `outputs/` with a JSON of the panel
 
