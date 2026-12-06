@@ -45,7 +45,8 @@ only under the AIST Dance DB terms.
   nose to the shoulder midpoint; cut along the true bone and pasted between its noised end joints, so the
   content stretches along the bone while its width stays `radius`), or `bones + discs`
 - **Discs** — `body (13)` (nose without eyes / ears) or all 17 joints, radius in source pixels, soft edge,
-  zoom (output px per source px), background colour, grayscale, nearer discs drawn on top
+  zoom (output px per source px), background colour (`eyedropper` shows the whole frame and picks the clicked
+  colour, e.g. to hide the discs in the studio backdrop), grayscale, nearer discs drawn on top
 - **Tracking** — hips midpoint (default), any joint, or fixed; the tracked point (unnoised) stays at the canvas
   centre, optional Gaussian smoothing
 - **Playback** — real speed (every 2nd source frame at 30 fps) or slow ×0.5, loop, space toggles play

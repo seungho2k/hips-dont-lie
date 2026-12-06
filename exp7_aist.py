@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 
+import cv2
 import imageio.v2 as imageio
 import numpy as np
 import viser
@@ -105,6 +106,9 @@ def main():
         g_feather = server.gui.add_slider("soft edge (px)", 0.0, 40.0, 0.5, 2.0)
         g_zoom = server.gui.add_slider("zoom", 0.5, 6.0, 0.05, 2.0, hint="Output px per source px.")
         g_bg = server.gui.add_rgb("background", (0, 0, 0))
+        g_pick = server.gui.add_button("eyedropper: pick background from video",
+                                       hint="Shows the whole (unnoised) video frame; click a spot to use its "
+                                            "colour as the background. Click the button again to cancel.")
         g_gray = server.gui.add_checkbox("grayscale", False)
         g_depth = server.gui.add_checkbox("near on top", True, hint="Discs nearer to the camera are drawn last.")
     with server.gui.add_folder("Tracking"):
@@ -142,7 +146,7 @@ def main():
     sched_visibility()
 
     # ------------------------------------------------------------------ clip state
-    st: dict = {"clip": None, "tau": None, "eps": None, "anchor": None}
+    st: dict = {"clip": None, "tau": None, "eps": None, "anchor": None, "picking": False, "was_playing": False}
     lock = threading.RLock()
 
     def set_status(msg: str):
@@ -244,6 +248,15 @@ def main():
             if got is None:
                 return None
             crop, origin = got
+            if st["picking"]:                                     # whole crop, aligned like the discs
+                z = g_zoom.value
+                M = np.array([[1 / z, 0, st["anchor"][i][0] - origin[0] - VIDEO_W / 2 / z],
+                              [0, 1 / z, st["anchor"][i][1] - origin[1] - VIDEO_H / 2 / z]])
+                lk = look()
+                img = cv2.warpAffine(crop, M, (VIDEO_W, VIDEO_H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                     borderMode=cv2.BORDER_CONSTANT,
+                                     borderValue=tuple(float(v) for v in lk.background[::-1]))
+                return finish(img.astype(np.float32), lk)
             full = g_joints.value.startswith("all")
             keep = np.array([j for j in range(17) if full or j not in FACE])
             src = c["uv"][i]
@@ -283,6 +296,50 @@ def main():
     server.initial_camera.look_at = (0.0, 0.0, 0.0)
     server.initial_camera.position = (0.0, 0.0, 1.08 * PLANE_H / 2 / np.tan(fov0 / 2))
     g_fit.on_click(lambda e: [fit(c) for c in server.get_clients().values()])
+
+    def end_pick():
+        st["picking"] = False
+        server.scene.remove_click_callback()
+        g_pick.label = "eyedropper: pick background from video"
+        g_play.value = st["was_playing"]
+
+    def on_pick(ev):
+        o, d = np.asarray(ev.ray_origin), np.asarray(ev.ray_direction)
+        if abs(d[2]) < 1e-9:
+            return
+        x, y, _ = o - o[2] / d[2] * d                             # hit on the image plane z = 0
+        u = (x / (PLANE_H * VIDEO_W / VIDEO_H) + 0.5) * VIDEO_W
+        v = (0.5 - y / PLANE_H) * VIDEO_H
+        with lock:
+            c = st["clip"]
+            i = int(g_frame.value)
+            got = c["store"].get(i) if c is not None else None
+            if got is None or not (0 <= u < VIDEO_W and 0 <= v < VIDEO_H):
+                set_status("eyedropper: click inside the frame")
+                return
+            crop, origin = got
+            p = st["anchor"][i] + (np.array([u, v]) - [VIDEO_W / 2, VIDEO_H / 2]) / g_zoom.value - origin
+            px, py = int(round(p[0])), int(round(p[1]))
+            h, w = crop.shape[:2]
+            if not (0 <= px < w and 0 <= py < h):
+                set_status("eyedropper: that spot is outside the decoded area")
+                return
+            box = crop[max(py - 2, 0):py + 3, max(px - 2, 0):px + 3].reshape(-1, 3)
+            b, g, r = np.median(box, axis=0)
+            g_bg.value = (int(r), int(g), int(b))
+            set_status(f"background ← rgb({int(r)}, {int(g)}, {int(b)})")
+        end_pick()
+
+    @g_pick.on_click
+    def _(_):
+        if st["picking"]:
+            end_pick()
+            return
+        st["picking"], st["was_playing"] = True, g_play.value
+        g_play.value = False
+        g_pick.label = "cancel eyedropper"
+        server.scene.on_click()(on_pick)
+        set_status("eyedropper: click a spot in the video")
 
     def loop():
         while True:
