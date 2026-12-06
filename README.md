@@ -36,6 +36,13 @@ and pasted on a plain background, so the dancer is seen only through those holes
 closest AIST genre to classical dance (sFM = advanced choreography, sBM = basic). Videos are for research use
 only under the AIST Dance DB terms.
 
+- **Motion** — `original`, or `A-MDM from frame`: the clip plays up to `branch at`, then A-MDM (LaFAN1) continues
+  from the dancer's pose there, to the end of the clip; the video keeps playing and is still cut at the
+  dancer's real joints, but pasted at the generated ones (`src/amdm_continue.py`). The seed frame takes
+  positions and velocities from the SMPL joints (renamed to the LaFAN1 skeleton, scaled to its leg length,
+  heading removed as in A-MDM's features); its rotation channels are inpainted by the model over a few
+  frames before the branch. `root motion: in place` keeps the body from travelling (turns stay). Needs
+  `SMPL-24`; generation runs at ~30 frames/s with redraws paused
 - **Skeleton** — `COCO-17` (the AIST++ keypoints: no pelvis, spine or neck) or `SMPL-24` (the AIST++ SMPL fits:
   pelvis, spine1–3, neck, collars, head, hands, feet). SMPL-24 needs the SMPL model (python v1.1.0, free
   registration at smpl.is.tue.mpg.de) anywhere under `data/smpl/`; the male model is used, as in the AIST++

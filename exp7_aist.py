@@ -74,6 +74,18 @@ def main():
                                         hint="sBM = basic dance (short loops), sFM = advanced choreography.")
         g_cam = server.gui.add_dropdown("camera", tuple(f"c{k:02d}" for k in range(1, 10)), initial_value="c01")
         g_status = server.gui.add_markdown("")
+    with server.gui.add_folder("Motion"):
+        g_motion = server.gui.add_dropdown("motion", ("original", "A-MDM from frame"), initial_value="original",
+                                           hint="A-MDM from frame: the original plays up to the branch, then the "
+                                                "pose is handed to A-MDM (LaFAN1) and the generated motion is "
+                                                "shown, still cut from the playing video at the dancer's real "
+                                                "joints. Needs skeleton SMPL-24.")
+        g_branch = server.gui.add_slider("branch at (s)", 0.1, 60.0, 0.1, 5.0)
+        g_gseed = server.gui.add_number("A-MDM seed", 0, step=1)
+        g_groot = server.gui.add_dropdown("root motion", ("free", "in place"), initial_value="free",
+                                          hint="in place: the generated body turns but does not travel, so it "
+                                               "stays on stage instead of walking away from the camera.")
+        g_gen = server.gui.add_button("Generate continuation", color="violet")
     with server.gui.add_folder("Playback"):
         g_play = server.gui.add_checkbox("playing", True)
         g_frame = server.gui.add_slider("frame", 0, 1, 1, 0)
@@ -196,6 +208,7 @@ def main():
         uv, depth = data.project(X, cam)
         crop_uv = uv
         skel = COCO_SKEL
+        Xs = None
         if g_skel.value == "SMPL-24":
             if smpl_model is None:
                 set_status("SMPL-24 needs the SMPL model in data/smpl/ (showing COCO-17)")
@@ -229,7 +242,8 @@ def main():
             store = FrameStore(path, crop_uv, on_progress=progress)
             box.append(store)
             st["clip"] = dict(seq=seq, cam=cam_name, uv=uv, depth=depth, hips=hips, scale=0.5 * height,
-                              store=store, skel=skel)
+                              store=store, skel=skel, X3=Xs if skel is SMPL_SKEL else None, camera=cam)
+            g_branch.max = max(round(len(uv) / ANNO_FPS - 0.5, 1), 0.2)
             g_frame.max = store.n - 1
             g_frame.value = min(g_frame.value, store.n - 1)
             g_xstart.max = round(len(uv) / ANNO_FPS, 1)
@@ -251,12 +265,42 @@ def main():
                                half_width=g_dwidth.value, sharpness=g_dsharp.value)
         return None
 
+    def display_motion(c: dict):
+        """Points the cut discs / bones are pasted at (before noise): the clip's own joints, or after the
+        branch the A-MDM continuation projected into the same camera."""
+        gen = st.get("gen")
+        st["disp_note"] = ""
+        if g_motion.value == "original":
+            return c["uv"], c["depth"], c["hips"]
+        if c["X3"] is None:
+            st["disp_note"] = "A-MDM mode needs skeleton SMPL-24 (and a sequence with an SMPL fit)"
+            return c["uv"], c["depth"], c["hips"]
+        if gen is None or gen["seq"] != c["seq"]:
+            st["disp_note"] = "A-MDM: press Generate continuation"
+            return c["uv"], c["depth"], c["hips"]
+        f0, n_src = gen["f0"], len(c["uv"])
+        W = st["cont"].to_world(gen["feats"], f0, in_place=g_groot.value == "in place")
+        key = np.concatenate([c["X3"][f0][None], W])            # at source frames f0, f0+2, f0+4, ...
+        X = c["X3"][:n_src].copy()
+        idx = np.arange(f0, n_src)
+        kf = np.minimum((idx - f0) / 2.0, len(key) - 1)
+        k0 = np.floor(kf).astype(int)
+        k1 = np.minimum(k0 + 1, len(key) - 1)
+        w = (kf - k0)[:, None, None]
+        X[f0:] = (1 - w) * key[k0] + w * key[k1]
+        uv, depth = data.project(X, c["camera"])
+        return uv, depth, uv[:, [1, 2]].mean(1)
+
     def rebuild(_=None):
         """Recompute tau per source frame, noise and the tracking anchor."""
         with lock:
             c = st["clip"]
             if c is None:
                 return
+            d_uv, d_depth, d_hips = display_motion(c)
+            st["disp"] = (d_uv, d_depth, d_hips)
+            if st["disp_note"]:
+                set_status(st["disp_note"])
             n_src, s = len(c["uv"]), step()
             n_out = (n_src + s - 1) // s
             sch = schedule()
@@ -266,14 +310,14 @@ def main():
             st["eps"] = np.repeat(eps, s, axis=0)[:n_src]
             t = g_track.value
             if t == "fixed":
-                anchor = np.repeat(c["hips"].mean(0, keepdims=True), n_src, 0)
+                anchor = np.repeat(d_hips.mean(0, keepdims=True), n_src, 0)
             elif t == "hips mid":
-                anchor = c["hips"].copy()
+                anchor = d_hips.copy()
             elif t in c["skel"]["names"]:
-                anchor = c["uv"][:, c["skel"]["names"].index(t)].copy()
+                anchor = d_uv[:, c["skel"]["names"].index(t)].copy()
             else:
                 set_status(f"{t} is not in {g_skel.value if c['skel'] is SMPL_SKEL else 'COCO-17'}: tracking hips mid")
-                anchor = c["hips"].copy()
+                anchor = d_hips.copy()
             sig = g_tsmooth.value * s                           # output frames -> source frames
             if sig > 0:
                 from scipy.ndimage import gaussian_filter1d
@@ -285,8 +329,47 @@ def main():
 
     for h in (g_stype, g_pframes, g_pcount, g_ppeak, g_pattack, g_pdecay, g_rfade, g_rstart, g_rpeak, g_rcurve,
               g_rpower, g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp, g_base, g_ncoh, g_seed, g_track, g_tsmooth, g_tflat,
-              g_speed):
+              g_speed, g_motion, g_groot):
         h.on_update(rebuild)
+
+    @g_gen.on_click
+    def _(_):
+        c = st["clip"]
+        if c is None or c["X3"] is None:
+            set_status("Generate needs skeleton SMPL-24 (and a sequence with an SMPL fit)")
+            return
+        g_gen.disabled = True
+
+        def work():
+            try:
+                if st.get("cont") is None:
+                    set_status("loading A-MDM …")
+                    from amdm_continue import Continuer
+                    st["cont"] = Continuer()
+                cont = st["cont"]
+                cont.setup(c["X3"])
+                st["busy"] = True                                  # pause redraws: they slow the model 4x
+                n_src = len(c["uv"])
+                f0 = int(np.clip(g_branch.value * ANNO_FPS, 4, n_src - 4))
+                n = (n_src - 1 - f0) // 2
+                seed = int(g_gseed.value)
+                t0 = time.time()
+                feats = cont.generate_feats(f0, n, seed,
+                                            progress=lambda p: set_status(f"A-MDM: generating {p:.0%} of {n} frames"))
+                with lock:
+                    st["gen"] = dict(seq=c["seq"], f0=f0, seed=seed, feats=feats)
+                if g_motion.value == "original":
+                    g_motion.value = "A-MDM from frame"           # triggers rebuild
+                else:
+                    rebuild()
+                set_status(f"A-MDM: {n} frames from {f0 / ANNO_FPS:.1f} s in {time.time() - t0:.0f} s")
+            except Exception as e:                                # noqa: BLE001
+                set_status(f"A-MDM failed: {e}")
+                raise
+            finally:
+                st["busy"] = False
+                g_gen.disabled = False
+        threading.Thread(target=work, daemon=True).start()
     def seq_options():
         """Limit the sequence list to SMPL-fitted ones for SMPL-24 (keeping the selection when possible)."""
         opts = smpl_seqs if g_skel.value == "SMPL-24" and smpl_seqs and smpl_model is not None else seqs
@@ -333,15 +416,16 @@ def main():
             full = g_joints.value.startswith("all")
             nj = c["uv"].shape[1]
             keep = np.array([j for j in range(nj) if full or j not in sk["hidden"]])
-            src = c["uv"][i]
-            center, scale = c["hips"][i], c["scale"]
+            src = c["uv"][i]                                          # cut at the dancer's real joints
+            d_uv, d_depth, d_hips = st["disp"]
+            center, scale = d_hips[i], c["scale"]
             ab = float(alpha_bar(st["tau"][i], T))
-            y0 = (src - center) / scale
+            y0 = (d_uv[i] - center) / scale
             k = np.sqrt(ab) if g_nshrink.value else 1.0
             y = k * y0 + np.sqrt(1 - ab) * g_nscale.value * st["eps"][i]
             pos = center + scale * y                                  # noised source-px position
             dst = np.array([VIDEO_W / 2, VIDEO_H / 2]) + g_zoom.value * (pos - st["anchor"][i])
-            depth = c["depth"][i]
+            depth = d_depth[i]
             lk = look()
             canvas = blank_canvas(lk)
             ext = lambda a: np.concatenate([a] + [a[list(v)].mean(0, keepdims=True) for v in sk["virtual"]])
@@ -449,7 +533,7 @@ def main():
         while True:
             t0 = time.time()
             c = st["clip"]
-            if c is not None:
+            if c is not None and not st.get("busy"):
                 i = int(g_frame.value)
                 if g_play.value:
                     nxt = i + step()
