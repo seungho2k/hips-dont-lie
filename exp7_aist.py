@@ -26,6 +26,7 @@ import viser
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from aist import ANNO_FPS, COCO, FACE, Aist  # noqa: E402
+import smpl as smpl_mod  # noqa: E402
 from patches import Look, alpha_bar, blank_canvas, coherent_noise, draw_bones, draw_discs, finish, FrameStore  # noqa: E402
 from schedule import DipSchedule, PulseSchedule, RampSchedule  # noqa: E402
 from viewer_common import CurvePlot, PersistentGui, add_space_toggle  # noqa: E402
@@ -34,11 +35,14 @@ OUT_DIR = os.path.join(ROOT, "outputs")
 VIDEO_W, VIDEO_H, OUT_FPS = 1080, 1350, 30
 T = 15.0
 PLANE_H = 1.35                      # scene units for the image plane
-TRACK = ("hips mid", "fixed", *COCO)
-NECK = 17                           # virtual point: midpoint of the (noised) shoulders
-BODY_BONES = [(0, NECK), (5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
-              (11, 13), (13, 15), (12, 14), (14, 16)]
-FACE_BONES = [(0, 1), (0, 2), (1, 3), (2, 4)]
+TRACK = ("hips mid", "fixed", *COCO, *(j for j in smpl_mod.JOINTS if j not in COCO))
+SKELETONS = ("COCO-17", "SMPL-24")
+# COCO: point 17 is virtual, the midpoint of the (noised) shoulders, so the head bone runs nose -> neck
+COCO_SKEL = dict(names=COCO, hips=(11, 12), hidden=FACE, virtual=[(5, 6)],
+                 bones=[(0, 17), (5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
+                        (11, 13), (13, 15), (12, 14), (14, 16), (0, 1), (0, 2), (1, 3), (2, 4)])
+SMPL_SKEL = dict(names=smpl_mod.JOINTS, hips=(1, 2), hidden=smpl_mod.ENDS, virtual=[], bones=smpl_mod.BONES)
+SMPL_DIR = os.path.join(ROOT, "data/smpl")
 
 
 def main():
@@ -53,7 +57,15 @@ def main():
     server.scene.set_up_direction("+y")
 
     # ------------------------------------------------------------------ GUI
+    smpl_seqs = data.smpl_sequences("gJB")
+    smpl_path = smpl_mod.find_model(SMPL_DIR) if os.path.isdir(SMPL_DIR) else None
+    smpl_model = smpl_mod.Smpl(smpl_path) if smpl_path else None
+
     with server.gui.add_folder("Clip"):
+        g_skel = server.gui.add_dropdown("skeleton", SKELETONS, initial_value="COCO-17",
+                                         hint="COCO-17: AIST++ keypoints (no spine). SMPL-24: AIST++ SMPL fits "
+                                              "(pelvis, spine1-3, neck, collars, hands, feet); only some "
+                                              "sequences have one, and the list is limited to those.")
         g_seq = server.gui.add_dropdown("sequence", tuple(seqs), initial_value=default_seq,
                                         hint="sBM = basic dance (short loops), sFM = advanced choreography.")
         g_cam = server.gui.add_dropdown("camera", tuple(f"c{k:02d}" for k in range(1, 10)), initial_value="c01")
@@ -99,8 +111,9 @@ def main():
                                           hint="discs: a circle at each joint. bones: a capsule along each bone "
                                                "(nose to shoulder midpoint for the head), stretched between its "
                                                "noised end joints.")
-        g_joints = server.gui.add_dropdown("joints", ("body (13)", "all (17)"), initial_value="body (13)",
-                                           hint="body: nose without eyes / ears.")
+        g_joints = server.gui.add_dropdown("joints", ("body", "all"), initial_value="body",
+                                           hint="body: COCO without eyes / ears, SMPL without the hand and foot "
+                                                "end joints (and their bones).")
         g_radius = server.gui.add_slider("radius (src px)", 4.0, 150.0, 1.0, 30.0,
                                          hint="Disc radius, or half the bone width.")
         g_feather = server.gui.add_slider("soft edge (px)", 0.0, 40.0, 0.5, 2.0)
@@ -154,20 +167,40 @@ def main():
 
     def load_clip(_=None):
         seq, cam_name = g_seq.value, g_cam.value
+        key = (seq, cam_name, g_skel.value)
+        with lock:
+            if st.get("loading") == key:                          # duplicate trigger for the same clip
+                return
+            st["loading"] = key
         set_status(f"loading {seq} / {cam_name} …")
         X = data.keypoints3d(seq)
         cam = data.camera(seq, cam_name)
         uv, depth = data.project(X, cam)
+        crop_uv = uv
+        skel = COCO_SKEL
+        if g_skel.value == "SMPL-24":
+            if smpl_model is None:
+                set_status("SMPL-24 needs the SMPL model in data/smpl/ (showing COCO-17)")
+                time.sleep(1.5)
+            elif seq not in smpl_seqs:
+                set_status(f"{seq} has no SMPL fit (showing COCO-17)")
+                time.sleep(1.5)
+            else:
+                Xs = data.smpl_joints(seq, smpl_model)[:len(X)]
+                uv_s, depth_s = data.project(Xs, cam)
+                crop_uv = np.concatenate([uv[:len(uv_s)], uv_s], axis=1)    # crops cover both skeletons
+                uv, depth, skel = uv_s, depth_s, SMPL_SKEL
         try:
             path = data.video_path(seq, cam_name, progress=lambda p: set_status(f"downloading video {p:.0%}"))
         except Exception as e:                                           # noqa: BLE001
             set_status(f"video download failed: {e}")
+            st["loading"] = None
             return
         with lock:
             if st["clip"] is not None:
                 st["clip"]["store"].stop()
-            hips = uv[:, [11, 12]].mean(1)
-            height = np.median(uv[..., 1].max(1) - uv[..., 1].min(1))
+            hips = uv[:, list(skel["hips"])].mean(1)
+            height = np.median(crop_uv[..., 1].max(1) - crop_uv[..., 1].min(1))
             box: list[FrameStore] = []
 
             def progress(p):
@@ -175,10 +208,10 @@ def main():
                 set_status(f"{seq} / {cam_name}: {n} frames ({n / ANNO_FPS:.1f} s), decoded {p:.0%}")
                 if box and box[0].done:
                     g_frame.max = n - 1
-            store = FrameStore(path, uv, on_progress=progress)
+            store = FrameStore(path, crop_uv, on_progress=progress)
             box.append(store)
             st["clip"] = dict(seq=seq, cam=cam_name, uv=uv, depth=depth, hips=hips, scale=0.5 * height,
-                              store=store)
+                              store=store, skel=skel)
             g_frame.max = store.n - 1
             g_frame.value = min(g_frame.value, store.n - 1)
             g_xstart.max = round(len(uv) / ANNO_FPS, 1)
@@ -211,15 +244,18 @@ def main():
             sch = schedule()
             lv = sch.levels(n_out) if sch is not None else np.zeros(n_out)
             st["tau"] = np.repeat(lv, s)[:n_src]
-            eps = coherent_noise(n_out, (17, 2), float(g_ncoh.value), int(g_seed.value))
+            eps = coherent_noise(n_out, (c["uv"].shape[1], 2), float(g_ncoh.value), int(g_seed.value))
             st["eps"] = np.repeat(eps, s, axis=0)[:n_src]
             t = g_track.value
             if t == "fixed":
                 anchor = np.repeat(c["hips"].mean(0, keepdims=True), n_src, 0)
             elif t == "hips mid":
                 anchor = c["hips"].copy()
+            elif t in c["skel"]["names"]:
+                anchor = c["uv"][:, c["skel"]["names"].index(t)].copy()
             else:
-                anchor = c["uv"][:, COCO.index(t)].copy()
+                set_status(f"{t} is not in {g_skel.value if c['skel'] is SMPL_SKEL else 'COCO-17'}: tracking hips mid")
+                anchor = c["hips"].copy()
             sig = g_tsmooth.value * s                           # output frames -> source frames
             if sig > 0:
                 from scipy.ndimage import gaussian_filter1d
@@ -231,7 +267,23 @@ def main():
               g_rpower, g_dhigh, g_dlow, g_dcenter, g_dwidth, g_dsharp, g_base, g_ncoh, g_seed, g_track, g_tsmooth,
               g_speed):
         h.on_update(rebuild)
-    g_seq.on_update(lambda _: threading.Thread(target=load_clip, daemon=True).start())
+    def seq_options():
+        """Limit the sequence list to SMPL-fitted ones for SMPL-24 (keeping the selection when possible)."""
+        opts = smpl_seqs if g_skel.value == "SMPL-24" and smpl_seqs and smpl_model is not None else seqs
+        old = g_seq.value
+        g_seq.options = tuple(opts)
+        g_seq.value = old if old in opts else next((q for q in opts if "_sFM_" in q), opts[0])
+
+    def start_load(_=None):
+        threading.Thread(target=load_clip, daemon=True).start()
+
+    def on_skel(_):
+        seq_options()
+        start_load()
+
+    seq_options()
+    g_seq.on_update(start_load)
+    g_skel.on_update(on_skel)
     g_cam.on_update(lambda _: threading.Thread(target=load_clip, daemon=True).start())
 
     def look() -> Look:
@@ -257,8 +309,10 @@ def main():
                                      borderMode=cv2.BORDER_CONSTANT,
                                      borderValue=tuple(float(v) for v in lk.background[::-1]))
                 return finish(img.astype(np.float32), lk)
+            sk = c["skel"]
             full = g_joints.value.startswith("all")
-            keep = np.array([j for j in range(17) if full or j not in FACE])
+            nj = c["uv"].shape[1]
+            keep = np.array([j for j in range(nj) if full or j not in sk["hidden"]])
             src = c["uv"][i]
             center, scale = c["hips"][i], c["scale"]
             ab = float(alpha_bar(st["tau"][i], T))
@@ -271,8 +325,9 @@ def main():
             lk = look()
             canvas = blank_canvas(lk)
             if g_shape.value.startswith("bones"):
-                ext = lambda a: np.concatenate([a, a[[5, 6]].mean(0, keepdims=True)])
-                bones = BODY_BONES + (FACE_BONES if full else [])
+                ext = lambda a: np.concatenate([a] + [a[list(v)].mean(0, keepdims=True) for v in sk["virtual"]])
+                bones = [(a, b) for a, b in sk["bones"]
+                         if full or (a not in sk["hidden"] and b not in sk["hidden"])]
                 draw_bones(canvas, crop, origin, ext(src), ext(dst), bones, ext(depth), lk)
             if g_shape.value.endswith("discs"):
                 draw_discs(canvas, crop, origin, src[keep], dst[keep], depth[keep], lk)

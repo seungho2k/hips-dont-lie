@@ -36,6 +36,11 @@ and pasted on a plain background, so the dancer is seen only through those holes
 closest AIST genre to classical dance (sFM = advanced choreography, sBM = basic). Videos are for research use
 only under the AIST Dance DB terms.
 
+- **Skeleton** — `COCO-17` (the AIST++ keypoints: no pelvis, spine or neck) or `SMPL-24` (the AIST++ SMPL fits:
+  pelvis, spine1–3, neck, collars, head, hands, feet). SMPL-24 needs the SMPL model (python v1.1.0, free
+  registration at smpl.is.tue.mpg.de) anywhere under `data/smpl/`; the male model is used, as in the AIST++
+  fits. The public SMPL fits cover only 41 of the 141 Ballet Jazz sequences (4 of them sFM), and the
+  sequence list is limited to those
 - **Noise** — the disc is cut at the true joint and pasted at a noised position, like a diffusion forward
   process in body-normalised coordinates (origin at the hips midpoint, unit = half the body height):
   `y_τ = √ᾱ(τ) y + √(1−ᾱ(τ)) σ ε` with a cosine ᾱ over τ ∈ [0, 15]. `shrink √ᾱ` off adds noise only;

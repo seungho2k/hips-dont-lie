@@ -185,6 +185,8 @@ class PersistentGui:
         self._json, self._os = _json, _os
         self.path = path
         self.handles = handles
+        import threading as _threading
+        self._lock = _threading.Lock()
 
     def restore(self):
         if not self._os.path.exists(self.path):
@@ -210,6 +212,10 @@ class PersistentGui:
             h.on_update(lambda _: self.save())
 
     def save(self):
+        with self._lock:                  # callbacks run on several threads; they share the tmp file
+            self._save()
+
+    def _save(self):
         data = {}
         for k, h in self.handles.items():
             v = h.value

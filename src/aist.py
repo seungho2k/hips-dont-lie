@@ -35,6 +35,18 @@ class Aist:
         d = pickle.load(open(os.path.join(self.root, "keypoints3d", seq + ".pkl"), "rb"))
         return np.asarray(d["keypoints3d_optim"], np.float64)
 
+    def smpl_sequences(self, genre: str = "gJB") -> list[str]:
+        d = os.path.join(self.root, "motions")
+        if not os.path.isdir(d):
+            return []
+        return sorted(f[:-4] for f in os.listdir(d) if f.startswith(genre) and f.endswith(".pkl"))
+
+    def smpl_joints(self, seq: str, model) -> np.ndarray:
+        """(N, 24, 3) SMPL joints in the keypoints3d world frame (cm, 60 fps); model: smpl.Smpl."""
+        d = pickle.load(open(os.path.join(self.root, "motions", seq + ".pkl"), "rb"))
+        s = float(np.asarray(d["smpl_scaling"]).reshape(-1)[0])
+        return model.joints(np.asarray(d["smpl_poses"], np.float64), np.asarray(d["smpl_trans"], np.float64), s)
+
     def camera(self, seq: str, cam: str = "c01") -> dict:
         cams = json.load(open(os.path.join(self.root, "cameras", self.mapping[seq] + ".json")))
         return next(c for c in cams if c["name"] == cam)
