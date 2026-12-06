@@ -9,4 +9,5 @@ mkdir -p .cache/aist && cd .cache/aist
 [ -f cameras/mapping.txt ] || { curl -L -o cameras.zip "$REL/cameras.zip" && unzip -oq cameras.zip -x "__MACOSX/*" && rm cameras.zip; }
 curl -L -o keypoints3d.zip "$REL/keypoints3d.zip"           # 834 MB, all genres
 unzip -oq keypoints3d.zip "keypoints3d/${GENRE}*" && rm keypoints3d.zip
+[ -d motions ] || { curl -L -o motions.zip "$REL/motions.zip" && unzip -oq motions.zip "motions/${GENRE}*" && rm motions.zip; }   # SMPL fits, 79 MB
 echo "ready: uv run python exp7_aist.py"
