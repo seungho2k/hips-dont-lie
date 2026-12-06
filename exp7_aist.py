@@ -47,6 +47,8 @@ COCO_SKEL = dict(names=COCO, hips=(11, 12), hidden=FACE, virtual=[(5, 6), (11, 1
 SMPL_SKEL = dict(names=smpl_mod.JOINTS, hips=(1, 2), hidden=smpl_mod.ENDS, virtual=[], head=(15,),
                  bones=smpl_mod.BONES, torso_box=[], torso_spine=[], spine_points=[])
 SMPL_DIR = os.path.join(ROOT, "data/smpl")
+# SMPL joints in COCO-17 order (eyes / ears / nose all at the SMPL head joint), to show SMPL with COCO's joints
+SMPL_AS_COCO = np.array([15, 15, 15, 15, 15, 16, 17, 18, 19, 20, 21, 1, 2, 4, 5, 7, 8])
 
 
 def main():
@@ -70,6 +72,11 @@ def main():
                                          hint="COCO-17: AIST++ keypoints (no spine). SMPL-24: AIST++ SMPL fits "
                                               "(pelvis, spine1-3, neck, collars, hands, feet); only some "
                                               "sequences have one, and the list is limited to those.")
+        g_smplset = server.gui.add_dropdown("SMPL joints", ("COCO set", "all 24"), initial_value="COCO set",
+                                            hint="COCO set: with SMPL-24, show only the joints COCO has (head, "
+                                                 "shoulders, elbows, wrists, hips, knees, ankles: 13 with "
+                                                 "joints = body) and draw them like COCO (torso box / spine "
+                                                 "option). all 24: every SMPL joint and bone.")
         g_seq = server.gui.add_dropdown("sequence", tuple(seqs), initial_value=default_seq,
                                         hint="sBM = basic dance (short loops), sFM = advanced choreography.")
         g_cam = server.gui.add_dropdown("camera", tuple(f"c{k:02d}" for k in range(1, 10)), initial_value="c01")
@@ -197,7 +204,7 @@ def main():
 
     def load_clip(_=None):
         seq, cam_name = g_seq.value, g_cam.value
-        key = (seq, cam_name, g_skel.value)
+        key = (seq, cam_name, g_skel.value, g_smplset.value)
         with lock:
             if st.get("loading") == key:                          # duplicate trigger for the same clip
                 return
@@ -221,6 +228,8 @@ def main():
                 uv_s, depth_s = data.project(Xs, cam)
                 crop_uv = np.concatenate([uv[:len(uv_s)], uv_s], axis=1)    # crops cover both skeletons
                 uv, depth, skel = uv_s, depth_s, SMPL_SKEL
+                if g_smplset.value == "COCO set":
+                    uv, depth, skel = uv_s[:, SMPL_AS_COCO], depth_s[:, SMPL_AS_COCO], COCO_SKEL
         try:
             path = data.video_path(seq, cam_name, progress=lambda p: set_status(f"downloading video {p:.0%}"))
         except Exception as e:                                           # noqa: BLE001
@@ -242,7 +251,8 @@ def main():
             store = FrameStore(path, crop_uv, on_progress=progress)
             box.append(store)
             st["clip"] = dict(seq=seq, cam=cam_name, uv=uv, depth=depth, hips=hips, scale=0.5 * height,
-                              store=store, skel=skel, X3=Xs if skel is SMPL_SKEL else None, camera=cam)
+                              store=store, skel=skel, X3=Xs, camera=cam,
+                              jmap=SMPL_AS_COCO if Xs is not None and skel is COCO_SKEL else None)
             g_branch.max = max(round(len(uv) / ANNO_FPS - 0.5, 1), 0.2)
             g_frame.max = store.n - 1
             g_frame.value = min(g_frame.value, store.n - 1)
@@ -288,8 +298,10 @@ def main():
         k1 = np.minimum(k0 + 1, len(key) - 1)
         w = (kf - k0)[:, None, None]
         X[f0:] = (1 - w) * key[k0] + w * key[k1]
+        if c["jmap"] is not None:
+            X = X[:, c["jmap"]]
         uv, depth = data.project(X, c["camera"])
-        return uv, depth, uv[:, [1, 2]].mean(1)
+        return uv, depth, uv[:, list(c["skel"]["hips"])].mean(1)
 
     def rebuild(_=None):
         """Recompute tau per source frame, noise and the tracking anchor."""
@@ -387,6 +399,7 @@ def main():
     seq_options()
     g_seq.on_update(start_load)
     g_skel.on_update(on_skel)
+    g_smplset.on_update(lambda _: start_load() if g_skel.value == "SMPL-24" else None)
     g_cam.on_update(lambda _: threading.Thread(target=load_clip, daemon=True).start())
 
     def look() -> Look:

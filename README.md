@@ -46,7 +46,8 @@ only under the AIST Dance DB terms.
 - **Skeleton** — `COCO-17` (the AIST++ keypoints: no pelvis, spine or neck) or `SMPL-24` (the AIST++ SMPL fits:
   pelvis, spine1–3, neck, collars, head, hands, feet). SMPL-24 needs the SMPL model (python v1.1.0, free
   registration at smpl.is.tue.mpg.de) anywhere under `data/smpl/`; the male model is used, as in the AIST++
-  fits. The public SMPL fits cover only 41 of the 141 Ballet Jazz sequences (4 of them sFM), and the
+  fits. `SMPL joints: COCO set` (default) shows SMPL with only COCO's joints (head for the face, no spine
+  joints) and draws them like COCO; `all 24` shows every SMPL joint and bone. The public SMPL fits cover only 41 of the 141 Ballet Jazz sequences (4 of them sFM), and the
   sequence list is limited to those
 - **Noise** — the disc is cut at the true joint and pasted at a noised position, like a diffusion forward
   process in body-normalised coordinates (origin at the hips midpoint, unit = half the body height):
