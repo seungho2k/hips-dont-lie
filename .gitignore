@@ -6,3 +6,4 @@ __pycache__/
 # rendered videos are large; keep them out of git
 outputs/
 data/
+.claude/worktrees/

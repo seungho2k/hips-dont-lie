@@ -1,21 +1,16 @@
 [project]
-name = "vdc-diffusion"
+name = "hips-dont-lie"
 version = "0.1.0"
+description = "Sports video seen only through discs at the joints"
 requires-python = ">=3.10,<3.11"
 dependencies = [
   "torch>=2.4",
   "numpy",
   "scipy",
-  "pyyaml",
-  "tqdm",
-  "matplotlib",
   "imageio",
-  "viser",
-  "gdown",
   "imageio-ffmpeg>=0.8.1",
   "huggingface-hub>=2.4.0",
   "transformers>=5.20.2",
-  "joblib>=1.6.0",
   "opencv-python>=5.1.0.95",
 ]
 
@@ -25,9 +20,4 @@ package = false
 [tool.pyright]
 venvPath = "."
 venv = ".venv"
-extraPaths = ["src", "third_party/AMDM"]
-
-[dependency-groups]
-dev = [
-    "playwright>=1.65.2",
-]
+extraPaths = ["src"]
