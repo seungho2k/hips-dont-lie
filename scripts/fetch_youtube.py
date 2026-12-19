@@ -78,8 +78,10 @@ def main():
     for p in (src, meta_path):
         if os.path.exists(p):
             os.remove(p)
+    import imageio_ffmpeg                  # ffmpeg bundled with imageio-ffmpeg: no system ffmpeg needed
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     print(f"downloading {start:.2f}–{end:.2f} s", flush=True)
-    run(["uvx", "yt-dlp", "--js-runtimes", "node", "--remote-components", "ejs:github", "--no-playlist",
+    run(["uvx", "yt-dlp", "--ffmpeg-location", ffmpeg, "--js-runtimes", "node", "--remote-components", "ejs:github", "--no-playlist",
          "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
          "--download-sections", f"*{start:.3f}-{end:.3f}", "--force-keyframes-at-cuts",
          "--downloader-args", "ffmpeg_o:-c:v libx264 -crf 12 -preset fast -pix_fmt yuv420p -c:a aac -b:a 192k",
@@ -91,7 +93,7 @@ def main():
     meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
 
     # the sound, played and exported through the viewer's band filter (the clip's video plays muted)
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vn", "-c:a", "copy", base + ".m4a"])
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", src, "-vn", "-c:a", "copy", base + ".m4a"])
 
     url = meta.get("webpage_url") or a.url
     link = dict(url=url, video_id=meta.get("id"), site=meta.get("extractor"), title=meta.get("title"),

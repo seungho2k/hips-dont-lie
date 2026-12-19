@@ -17,7 +17,7 @@ const MAX_DISCS = 128;            // 13 per person; uniform vectors are plentifu
 const COMPOSITE = `#version 300 es
 precision highp float;
 uniform sampler2D uSrc;
-uniform vec2 uSrcSize;    // video size in source px
+uniform vec2 uSrcSize;    // video size in source px (the original's, whatever size the texture is)
 uniform float uCanvasH;
 uniform float uZoom;
 uniform vec2 uOffset;     // canvas px = zoom * source px + offset
@@ -93,7 +93,8 @@ export class DiscRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.video);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-    this.size = [video.videoWidth, video.videoHeight];
+    // source px: the original's size when given (a light copy of the video maps to the same source px)
+    this.size = this.srcSize?.[0] ? this.srcSize : [video.videoWidth, video.videoHeight];
     this.hasFrame = true;
     return true;
   }

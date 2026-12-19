@@ -15,6 +15,9 @@ tall (person_heights), so one zoom and radius give people of about the same size
 from __future__ import annotations
 
 import datetime as dt
+import gzip
+import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -37,6 +40,14 @@ WEB_DIR = os.path.join(ROOT, "web")
 OUT_DIR = os.path.join(ROOT, "outputs")
 VIDEO_DIR = os.path.join(ROOT, ".cache/videos")          # clips: NAME.mp4 + NAME.npz (scripts/prepare_video.py)
 STATE_PATH = os.path.join(ROOT, ".cache/viewer_state.json")
+LITE_DIR = os.path.join(VIDEO_DIR, "lite")                # light copies for remote viewers (lite_copy)
+# remote viewers (any address but this machine's loopback, e.g. over Tailscale) get the light copies; LITE=1 for
+# every viewer, LITE=0 for none. The copy keeps the original's size and only drops the bits the eye does not
+# see: the clips are kept at CRF 14 (for exports), the copy is CRF LITE_CRF (18: visually lossless), preset slow.
+# LITE_HEIGHT (px, 0: the original's) shrinks it further, at a visible cost when zoomed in.
+LITE = os.environ.get("LITE", "auto")
+LITE_HEIGHT = int(os.environ.get("LITE_HEIGHT", 0))
+LITE_CRF = int(os.environ.get("LITE_CRF", 18))
 COCO = ("nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_shoulder", "right_shoulder",
         "left_elbow", "right_elbow", "left_wrist", "right_wrist", "left_hip", "right_hip", "left_knee",
         "right_knee", "left_ankle", "right_ankle")
@@ -44,7 +55,8 @@ COCO = ("nose", "left_eye", "right_eye", "left_ear", "right_ear", "left_shoulder
 # Hugging Face ViTPose++ weights carry only the COCO head); left_hip and right_hip stay as joints of their own
 JOINTS = COCO + ("hip",)
 HIP = len(COCO)
-TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css"}
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css",
+         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg"}
 CANVAS_W, CANVAS_H = 1080, 1350
 MAX_DISCS = 128                                         # as in web/render.js
 HIPS = (11, 12)
@@ -65,8 +77,44 @@ def video_info(path: str) -> dict:
     with this rate."""
     cap = cv2.VideoCapture(path)
     frames, fps = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), float(cap.get(cv2.CAP_PROP_FPS))
+    size = [int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))]
     cap.release()
-    return dict(frames=frames, video_fps=fps)
+    return dict(frames=frames, video_fps=fps, size=size)
+
+
+_lite_locks: dict[str, threading.Lock] = {}
+_lite_guard = threading.Lock()
+
+
+def lite_copy(path: str) -> str:
+    """A light copy of a clip's video (CRF LITE_CRF, the original's size unless LITE_HEIGHT, no sound, moov
+    first) in LITE_DIR, made on first use and again when the original is newer. Only what remote viewers
+    download: the keypoints stay in the original's px (the page maps by the original's size, so the copy's own
+    size does not matter) and exports render from the original. The sound is sent as it is."""
+    os.makedirs(LITE_DIR, exist_ok=True)
+    out = os.path.join(LITE_DIR, os.path.basename(path))
+    with _lite_guard:
+        lock = _lite_locks.setdefault(out, threading.Lock())
+    with lock:
+        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(path):
+            return out
+        ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-i", path, "-an"]
+        ff += ["-vf", f"scale=-2:'min({LITE_HEIGHT},ih)'"] if LITE_HEIGHT > 0 else []
+        ff += ["-c:v", "libx264", "-preset", "slow", "-crf", str(LITE_CRF), "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart"]
+        tmp = out[:-4] + ".tmp" + out[-4:]
+        subprocess.run(ff + [tmp], check=True)
+        os.replace(tmp, out)
+        return out
+
+
+def make_lite_copies():
+    """Light copies of every clip, in the background, so a remote viewer seldom waits for one."""
+    for name in video_clips():
+        try:
+            lite_copy(os.path.join(VIDEO_DIR, name + ".mp4"))
+        except Exception as e:                                               # noqa: BLE001
+            print(f"light copy of {name} failed: {e}", flush=True)
 
 
 def person_heights(uv: np.ndarray) -> list[float]:
@@ -496,6 +544,8 @@ class Prepares:
                     job["line"] = (err[-1] if err else tail[-1] if tail else f"exit {code}")[:300]
             if job["state"] == "done":
                 LIB.rescan(job["name"])
+                if LITE != "0":
+                    threading.Thread(target=make_lite_copies, daemon=True).start()
 
 
 LIB = Library()
@@ -516,15 +566,44 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     # ------------------------------------------------------------------ replies
-    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None, cache: str = "no-store"):
+        """A reply. cache "no-store": never kept; "revalidate": kept, asked again each time with its ETag (304
+        when unchanged); "immutable": kept (the URL names the version). Gzipped when that is worth it."""
+        extra = dict(extra or {})
+        if cache != "no-store" and code == 200:
+            etag = '"' + hashlib.blake2b(body, digest_size=12).hexdigest() + '"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            extra["ETag"] = etag
+        if len(body) > 512 and "gzip" in self.headers.get("Accept-Encoding", "") and not ctype.startswith(
+                ("video/", "audio/", "image/")):
+            body = gzip.compress(body, 6)
+            extra["Content-Encoding"] = "gzip"
+            extra["Vary"] = "Accept-Encoding"
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        self.send_header("Cache-Control", {"no-store": "no-store", "revalidate": "no-cache",
+                                           "immutable": "private, max-age=31536000, immutable"}[cache])
+        for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _lite(self, q: dict) -> bool:
+        """Whether this viewer gets the light copies (lite=0/1 in the URL overrides)."""
+        if q.get("lite") in ("0", "1"):
+            return q["lite"] == "1"
+        if LITE in ("0", "1"):
+            return LITE == "1"
+        try:
+            return not ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            return True
 
     def _json(self, obj, code: int = 200):
         self._send(code, json.dumps(obj).encode(), "application/json")
@@ -533,7 +612,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
     def _file(self, path: str, ctype: str):
-        """A file, with byte ranges (browsers seek in video that way; Safari needs it to play at all)."""
+        """A file, with byte ranges (browsers seek in video that way; Safari needs it to play at all). The URL
+        carries the clip's version, so the browser may keep what it fetched."""
         size = os.path.getsize(path)
         start, end, code = 0, size - 1, 200
         rng = self.headers.get("Range", "")
@@ -553,6 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
         self.send_header("Content-Length", str(end - start + 1))
         if code == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -584,22 +665,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(EXPORTS.status(q.get("id", "")))
             if url.path in ("/api/clip", "/api/keypoints", "/video", "/audio"):
                 got = LIB.get(q.get("seq", ""))
+                lite = self._lite(q)
                 if url.path == "/audio":
                     if not got["audio"]:
                         raise KeyError("this clip has no sound")
                     return self._file(got["audio"], "audio/mp4")
                 if url.path == "/api/keypoints":
-                    return self._send(200, got["uv"].astype("<f4").tobytes(), "application/octet-stream")
+                    return self._send(200, got["uv"].astype("<f4").tobytes(), "application/octet-stream",
+                                      cache="immutable")
                 if url.path == "/video":
-                    return self._file(got["path"], "video/mp4")
+                    return self._file(lite_copy(got["path"]) if lite else got["path"], "video/mp4")
+                files = [got["path"], got["path"][:-4] + ".npz"] + ([got["audio"]] if got["audio"] else [])
+                ver = f"{max(os.path.getmtime(f) for f in files):.0f}{'l' if lite else ''}"
                 return self._json(dict(fps=got["fps"], n=len(got["uv"]), frames=got["frames"],
-                                       video_fps=got["video_fps"], persons=got["persons"], heights=got["heights"],
-                                       ref_height=REF_HEIGHT, info=got["info"], has_audio=bool(got["audio"])))
+                                       video_fps=got["video_fps"], size=got["size"], persons=got["persons"],
+                                       heights=got["heights"], ref_height=REF_HEIGHT, info=got["info"],
+                                       has_audio=bool(got["audio"]), ver=ver, lite=lite))
             name = "index.html" if url.path in ("/", "") else url.path.lstrip("/")
             path = os.path.realpath(os.path.join(WEB_DIR, name))
             if path.startswith(os.path.realpath(WEB_DIR) + os.sep) and os.path.isfile(path):
                 return self._send(200, open(path, "rb").read(), TYPES.get(os.path.splitext(path)[1],
-                                                                          "application/octet-stream"))
+                                                                          "application/octet-stream"),
+                                  cache="revalidate")
             return self._json(dict(error="not found"), 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -640,9 +727,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not LIB.vids:
         print("no clips yet: add one in the page (Add clip), or run scripts/fetch_youtube.py", flush=True)
+    if LITE != "0":
+        threading.Thread(target=make_lite_copies, daemon=True).start()
     server = ThreadingHTTPServer(("", PORT), Handler)
     server.daemon_threads = True
-    print(f"open http://localhost:{PORT}", flush=True)
+    print(f"open http://localhost:{PORT} (remote viewers get light copies: LITE={LITE})", flush=True)
     server.serve_forever()
 
 

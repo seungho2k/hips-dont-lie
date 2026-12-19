@@ -418,7 +418,8 @@ async function openClip(token) {
     status(`cannot load ${label}: ${meta.error}`);
     return;
   }
-  const kp = new Float32Array(await (await fetch(`/api/keypoints?${q}`)).arrayBuffer());
+  const qv = `${q}&v=${meta.ver}`;                    // the clip's version: the browser may keep what it fetched
+  const kp = new Float32Array(await (await fetch(`/api/keypoints?${qv}`)).arrayBuffer());
   if (token !== loadToken) return;
   const P = meta.persons.length, nk = kp.length / (P * J * 2);
   const c = {
@@ -436,7 +437,8 @@ async function openClip(token) {
   ui.person.value = S.g_person;
   video.muted = true;
   video.loop = true;
-  video.src = `/video?${q}`;
+  renderer.srcSize = meta.size;                        // keypoints are in the original's px (a light copy is smaller)
+  video.src = `/video?${qv}`;
   const ok = await new Promise((resolve) => {
     const done = (v) => () => {
       video.removeEventListener('loadeddata', yes);
@@ -453,7 +455,7 @@ async function openClip(token) {
     return;
   }
   ui.soundNote.text = c.hasAudio ? 'loading the sound …' : 'this clip has no sound';
-  await sound.load(c.hasAudio ? `/audio?${q}` : null).then((ok) => {
+  await sound.load(c.hasAudio ? `/audio?${qv}` : null).then((ok) => {
     if (token === loadToken) ui.soundNote.text = !c.hasAudio ? 'this clip has no sound' : ok ? '' : 'the sound did not load';
   }).catch((e) => { ui.soundNote.text = `the sound did not load (${e.message})`; });
   if (token !== loadToken) return;
